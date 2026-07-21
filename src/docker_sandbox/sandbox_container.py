@@ -53,6 +53,7 @@ _MCP_SIDECAR_STDOUT_FILE_NAME = "mcp-sidecar-stdout.txt"
 _MCP_SIDECAR_STDERR_FILE_NAME = "mcp-sidecar-stderr.txt"
 _MCP_SIDECAR_METADATA_FILE_NAME = "mcp-sidecar-metadata.json"
 _MCP_SIDECAR_TOOL_CALLS_FILE_NAME = "mcp-sidecar-tool-calls.jsonl"
+_MCP_SIDECAR_EXPOSURE_FILE_NAME = "mcp-sidecar-exposure.json"
 _JINA_READER_START_RESULTS_FILE_NAME = "jina-reader-start-results.json"
 _JINA_READER_LOG_FILE_NAME = "jina-reader-logs.json"
 _JINA_READER_STDOUT_FILE_NAME = "jina-reader-stdout.txt"
@@ -90,7 +91,9 @@ _MCP_SIDECAR_ALIAS = "mcp-sidecar"
 _MCP_SIDECAR_PORT = 8000
 _MCP_SIDECAR_URL_ENVIRONMENT_VARIABLE = "MCP_SIDECAR_URL"
 _MCP_SIDECAR_AUDIT_LOG_PATH_ENVIRONMENT_VARIABLE = "MCP_SIDECAR_AUDIT_LOG_PATH"
+_MCP_SIDECAR_EXPOSURE_PATH_ENVIRONMENT_VARIABLE = "MCP_SIDECAR_EXPOSURE_PATH"
 _MCP_SIDECAR_OUTPUT_DIRECTORY = "/mcp-sidecar-output"
+_MCP_SIDECAR_CONFIG_DIRECTORY = "/mcp-sidecar-config"
 _JINA_READER_IMAGE_NAME = "ghcr.io/jina-ai/reader:oss"
 _JINA_READER_CONTAINER_NAME_PREFIX = "jina-reader"
 _JINA_READER_ALIAS = "jina-reader"
@@ -98,6 +101,7 @@ _JINA_READER_PORT = 8081
 _JINA_READER_URL_ENVIRONMENT_VARIABLE = "JINA_READER_URL"
 _JINA_READER_READINESS_URL = "https://example.com"
 _JINA_READER_READINESS_INTERVALS_SECONDS = (0.0, 1.0, 2.0, 4.0, 8.0, 16.0)
+_JINA_READER_CAPABILITY = "jina_reader"
 
 
 @dataclass(frozen=True)
@@ -147,6 +151,7 @@ def run_sandbox_container(
         configuration.profile.browser_surface,
     )
     _write_squid_configuration(configuration, run_directory, config_data)
+    _write_mcp_sidecar_exposure(configuration, run_directory)
     config_path = run_directory / "config.json"
     config_json = json.dumps(config_data, indent=2)
     config_path.write_text(f"{config_json}\n", encoding="utf-8")
@@ -852,9 +857,11 @@ def _build_mcp_sidecar_run_command(
     proxy_url = "http://egress-gateway:3128"
     source_mount = _build_mcp_sidecar_source_mount(configuration)
     output_mount = _build_mcp_sidecar_output_mount(run_directory)
+    exposure_mount = _build_mcp_sidecar_exposure_mount(run_directory)
     audit_log_path = (
         f"{_MCP_SIDECAR_OUTPUT_DIRECTORY}/{_MCP_SIDECAR_TOOL_CALLS_FILE_NAME}"
     )
+    exposure_path = f"{_MCP_SIDECAR_CONFIG_DIRECTORY}/{_MCP_SIDECAR_EXPOSURE_FILE_NAME}"
     return [
         _DOCKER_EXECUTABLE,
         "run",
@@ -878,10 +885,14 @@ def _build_mcp_sidecar_run_command(
         ),
         "--env",
         f"{_MCP_SIDECAR_AUDIT_LOG_PATH_ENVIRONMENT_VARIABLE}={audit_log_path}",
+        "--env",
+        f"{_MCP_SIDECAR_EXPOSURE_PATH_ENVIRONMENT_VARIABLE}={exposure_path}",
         "--mount",
         source_mount,
         "--mount",
         output_mount,
+        "--mount",
+        exposure_mount,
         _MCP_SIDECAR_IMAGE_NAME,
         "python",
         "-m",
@@ -903,6 +914,28 @@ def _build_mcp_sidecar_source_mount(configuration: DockerConfiguration) -> str:
 
 def _build_mcp_sidecar_output_mount(run_directory: Path) -> str:
     return f"type=bind,source={run_directory},target={_MCP_SIDECAR_OUTPUT_DIRECTORY}"
+
+
+def _build_mcp_sidecar_exposure_mount(run_directory: Path) -> str:
+    source_path = run_directory / _MCP_SIDECAR_EXPOSURE_FILE_NAME
+    return (
+        f"type=bind,source={source_path},"
+        f"target={_MCP_SIDECAR_CONFIG_DIRECTORY}/{_MCP_SIDECAR_EXPOSURE_FILE_NAME},"
+        "readonly"
+    )
+
+
+def _write_mcp_sidecar_exposure(
+    configuration: DockerConfiguration,
+    run_directory: Path,
+) -> None:
+    exposure = {
+        "tools": list(configuration.mcp_sidecar_tools),
+        "resources": list(configuration.mcp_sidecar_resources),
+    }
+    exposure_text = json.dumps(exposure, indent=2)
+    exposure_path = run_directory / _MCP_SIDECAR_EXPOSURE_FILE_NAME
+    exposure_path.write_text(f"{exposure_text}\n", encoding="utf-8")
 
 
 def _write_mcp_sidecar_start_results(
@@ -1313,6 +1346,7 @@ def _should_start_jina_reader(configuration: DockerConfiguration) -> bool:
     return (
         configuration.run_target == SandboxRunTarget.AGENT
         and configuration.profile.network_gateway is not None
+        and _JINA_READER_CAPABILITY in configuration.enabled_capabilities
     )
 
 

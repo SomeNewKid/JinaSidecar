@@ -281,6 +281,9 @@ class DockerConfiguration:
     environment_variables: tuple[tuple[str, str], ...] = ()
     local_environment_variable_names: frozenset[str] = frozenset()
     run_target: SandboxRunTarget = SandboxRunTarget.AGENT
+    enabled_capabilities: frozenset[str] = frozenset()
+    mcp_sidecar_tools: tuple[str, ...] = ()
+    mcp_sidecar_resources: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

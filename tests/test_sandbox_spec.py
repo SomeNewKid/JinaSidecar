@@ -24,6 +24,7 @@ def test_network_capability_resolves_gateway_profile(tmp_path: Path) -> None:
             [
                 "schema_version = 1",
                 'capabilities = ["network"]',
+                "[squid_proxy]",
                 'allowed_domains = [".example.com"]',
                 "allowed_ip_addresses = []",
             ]
@@ -49,6 +50,7 @@ def test_allowlists_require_network_capability(tmp_path: Path) -> None:
             [
                 "schema_version = 1",
                 "capabilities = []",
+                "[squid_proxy]",
                 'allowed_domains = [".example.com"]',
                 "allowed_ip_addresses = []",
             ]
@@ -57,6 +59,72 @@ def test_allowlists_require_network_capability(tmp_path: Path) -> None:
     )
 
     with pytest.raises(ValueError, match="require the network capability"):
+        load_sandbox_spec(spec_path)
+
+
+def test_squid_proxy_supports_domains_and_ip_addresses(tmp_path: Path) -> None:
+    """Verify Squid proxy allowlists are loaded from their own table."""
+    spec_path = tmp_path / "sandbox_spec.toml"
+    spec_path.write_text(
+        "\n".join(
+            [
+                "schema_version = 1",
+                'capabilities = ["network"]',
+                "[squid_proxy]",
+                'allowed_domains = [".example.com"]',
+                'allowed_ip_addresses = ["203.0.113.10"]',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    spec = load_sandbox_spec(spec_path)
+
+    assert spec.allowed_domains == (".example.com",)
+    assert spec.allowed_ip_addresses == ("203.0.113.10",)
+    assert spec.to_dict()["squid_proxy"] == {
+        "allowed_domains": [".example.com"],
+        "allowed_ip_addresses": ["203.0.113.10"],
+    }
+
+
+def test_squid_proxy_rejects_unknown_keys(tmp_path: Path) -> None:
+    """Verify Squid proxy settings fail closed for unsupported spec keys."""
+    spec_path = tmp_path / "sandbox_spec.toml"
+    spec_path.write_text(
+        "\n".join(
+            [
+                "schema_version = 1",
+                'capabilities = ["network"]',
+                "[squid_proxy]",
+                "allowed_domains = []",
+                "allowed_ip_addresses = []",
+                "transparent = true",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="Unsupported squid_proxy key"):
+        load_sandbox_spec(spec_path)
+
+
+def test_top_level_allowlists_are_unsupported(tmp_path: Path) -> None:
+    """Verify allowlists must be declared under the Squid proxy table."""
+    spec_path = tmp_path / "sandbox_spec.toml"
+    spec_path.write_text(
+        "\n".join(
+            [
+                "schema_version = 1",
+                'capabilities = ["network"]',
+                'allowed_domains = [".example.com"]',
+                "allowed_ip_addresses = []",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="Unsupported sandbox spec key"):
         load_sandbox_spec(spec_path)
 
 
@@ -83,6 +151,7 @@ def test_environment_variables_support_explicit_and_host_values(
             [
                 "schema_version = 1",
                 "capabilities = []",
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
                 "",
@@ -119,6 +188,7 @@ def test_environment_variables_require_exactly_one_value_source(
             [
                 "schema_version = 1",
                 "capabilities = []",
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
                 "",
@@ -133,6 +203,61 @@ def test_environment_variables_require_exactly_one_value_source(
         load_sandbox_spec(spec_path)
 
 
+def test_mcp_sidecar_exposure_supports_tools_and_resources(
+    tmp_path: Path,
+) -> None:
+    """Verify MCP sidecar exposure is loaded from the sandbox spec."""
+    spec_path = tmp_path / "sandbox_spec.toml"
+    spec_path.write_text(
+        "\n".join(
+            [
+                "schema_version = 1",
+                "capabilities = []",
+                "[squid_proxy]",
+                "allowed_domains = []",
+                "allowed_ip_addresses = []",
+                "",
+                "[mcp_sidecar]",
+                'tools = ["jina_read_url"]',
+                'resources = ["answer_format"]',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    spec = load_sandbox_spec(spec_path)
+
+    assert spec.mcp_sidecar_tools == ("jina_read_url",)
+    assert spec.mcp_sidecar_resources == ("answer_format",)
+    assert spec.to_dict()["mcp_sidecar"] == {
+        "tools": ["jina_read_url"],
+        "resources": ["answer_format"],
+    }
+
+
+def test_mcp_sidecar_exposure_rejects_unknown_keys(tmp_path: Path) -> None:
+    """Verify MCP sidecar exposure fails closed for unsupported spec keys."""
+    spec_path = tmp_path / "sandbox_spec.toml"
+    spec_path.write_text(
+        "\n".join(
+            [
+                "schema_version = 1",
+                "capabilities = []",
+                "[squid_proxy]",
+                "allowed_domains = []",
+                "allowed_ip_addresses = []",
+                "",
+                "[mcp_sidecar]",
+                'toolz = ["jina_read_url"]',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="Unsupported mcp_sidecar key"):
+        load_sandbox_spec(spec_path)
+
+
 def test_openai_capability_requires_network(tmp_path: Path) -> None:
     """Verify OpenAI cannot silently enable network access."""
     spec_path = tmp_path / "sandbox_spec.toml"
@@ -141,6 +266,7 @@ def test_openai_capability_requires_network(tmp_path: Path) -> None:
             [
                 "schema_version = 1",
                 'capabilities = ["openai"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -160,6 +286,7 @@ def test_openai_agents_capability_requires_network(tmp_path: Path) -> None:
             [
                 "schema_version = 1",
                 'capabilities = ["openai_agents"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -179,6 +306,27 @@ def test_mcp_client_capability_requires_network(tmp_path: Path) -> None:
             [
                 "schema_version = 1",
                 'capabilities = ["mcp_client"]',
+                "[squid_proxy]",
+                "allowed_domains = []",
+                "allowed_ip_addresses = []",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="requires the network capability"):
+        load_sandbox_spec(spec_path)
+
+
+def test_jina_reader_capability_requires_network(tmp_path: Path) -> None:
+    """Verify Jina Reader cannot silently enable network access."""
+    spec_path = tmp_path / "sandbox_spec.toml"
+    spec_path.write_text(
+        "\n".join(
+            [
+                "schema_version = 1",
+                'capabilities = ["jina_reader"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -198,6 +346,7 @@ def test_anthropic_python_capability_requires_network(tmp_path: Path) -> None:
             [
                 "schema_version = 1",
                 'capabilities = ["anthropic_python"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -217,6 +366,7 @@ def test_anthropic_claude_capability_requires_network(tmp_path: Path) -> None:
             [
                 "schema_version = 1",
                 'capabilities = ["anthropic_claude"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -236,6 +386,7 @@ def test_beeai_capability_requires_network(tmp_path: Path) -> None:
             [
                 "schema_version = 1",
                 'capabilities = ["ibm_beeai"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -255,6 +406,7 @@ def test_google_adk_capability_requires_network(tmp_path: Path) -> None:
             [
                 "schema_version = 1",
                 'capabilities = ["google_adk"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -274,6 +426,7 @@ def test_langchain_capability_requires_network(tmp_path: Path) -> None:
             [
                 "schema_version = 1",
                 'capabilities = ["langchain"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -293,6 +446,7 @@ def test_langgraph_capability_requires_network(tmp_path: Path) -> None:
             [
                 "schema_version = 1",
                 'capabilities = ["langgraph"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -312,6 +466,7 @@ def test_microsoft_agent_capability_requires_network(tmp_path: Path) -> None:
             [
                 "schema_version = 1",
                 'capabilities = ["microsoft_agent"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -331,6 +486,7 @@ def test_crewai_capability_requires_network(tmp_path: Path) -> None:
             [
                 "schema_version = 1",
                 'capabilities = ["crewai"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -350,6 +506,7 @@ def test_otto_agent_capability_requires_network(tmp_path: Path) -> None:
             [
                 "schema_version = 1",
                 'capabilities = ["otto_agent"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -371,6 +528,7 @@ def test_openai_capability_resolves_required_runtime_support(
             [
                 "schema_version = 1",
                 'capabilities = ["network", "openai"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -401,6 +559,7 @@ def test_openai_agents_capability_resolves_required_runtime_support(
             [
                 "schema_version = 1",
                 'capabilities = ["network", "openai_agents"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -434,6 +593,7 @@ def test_mcp_client_capability_resolves_required_runtime_support(
             [
                 "schema_version = 1",
                 'capabilities = ["network", "mcp_client"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -450,6 +610,34 @@ def test_mcp_client_capability_resolves_required_runtime_support(
     assert "openai-agents==0.18.2" not in dockerfile
 
 
+def test_jina_reader_capability_resolves_without_mcp_client_runtime(
+    tmp_path: Path,
+) -> None:
+    """Verify Jina Reader is an explicit capability independent of MCP client."""
+    spec_path = tmp_path / "sandbox_spec.toml"
+    spec_path.write_text(
+        "\n".join(
+            [
+                "schema_version = 1",
+                'capabilities = ["network", "jina_reader"]',
+                "[squid_proxy]",
+                "allowed_domains = []",
+                "allowed_ip_addresses = []",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    spec = load_sandbox_spec(spec_path)
+    profile = resolve_profile(spec)
+    dockerfile = generate_dockerfile(spec)
+
+    assert spec.has_capability("jina_reader") is True
+    assert spec.has_capability("mcp_client") is False
+    assert profile.network_gateway is not None
+    assert "mcp==1.28.1" not in dockerfile
+
+
 def test_anthropic_python_capability_resolves_required_runtime_support(
     tmp_path: Path,
 ) -> None:
@@ -460,6 +648,7 @@ def test_anthropic_python_capability_resolves_required_runtime_support(
             [
                 "schema_version = 1",
                 'capabilities = ["network", "anthropic_python"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -493,6 +682,7 @@ def test_anthropic_claude_capability_resolves_required_runtime_support(
             [
                 "schema_version = 1",
                 'capabilities = ["network", "anthropic_claude"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -530,6 +720,7 @@ def test_beeai_capability_resolves_required_runtime_support(
             [
                 "schema_version = 1",
                 'capabilities = ["network", "ibm_beeai"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -560,6 +751,7 @@ def test_google_adk_capability_resolves_required_runtime_support(
             [
                 "schema_version = 1",
                 'capabilities = ["network", "google_adk"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -590,6 +782,7 @@ def test_langchain_capability_resolves_required_runtime_support(
             [
                 "schema_version = 1",
                 'capabilities = ["network", "langchain"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -620,6 +813,7 @@ def test_langgraph_capability_resolves_required_runtime_support(
             [
                 "schema_version = 1",
                 'capabilities = ["network", "langgraph"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -651,6 +845,7 @@ def test_microsoft_agent_capability_resolves_required_runtime_support(
             [
                 "schema_version = 1",
                 'capabilities = ["network", "microsoft_agent"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -684,6 +879,7 @@ def test_crewai_capability_resolves_required_runtime_support(
             [
                 "schema_version = 1",
                 'capabilities = ["network", "crewai"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -729,6 +925,7 @@ def test_otto_agent_capability_resolves_required_runtime_support(
             [
                 "schema_version = 1",
                 'capabilities = ["network", "otto_agent"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -766,6 +963,7 @@ def test_playwright_chromium_capability_resolves_browser_runtime_support(
             [
                 "schema_version = 1",
                 'capabilities = ["playwright_chromium"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]
@@ -802,6 +1000,7 @@ def test_shell_access_capability_allows_process_spawn(tmp_path: Path) -> None:
             [
                 "schema_version = 1",
                 'capabilities = ["shell_access"]',
+                "[squid_proxy]",
                 "allowed_domains = []",
                 "allowed_ip_addresses = []",
             ]

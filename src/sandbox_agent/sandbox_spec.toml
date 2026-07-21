@@ -2,8 +2,11 @@ schema_version = 1
 capabilities = [
   "network",
   "mcp_client",
+  "jina_reader",
   "openai_agents",
 ]
+
+[squid_proxy]
 allowed_domains = [
   ".example.com",
   ".gov.uk",
@@ -11,3 +14,9 @@ allowed_domains = [
   ".nibblon.com"
 ]
 allowed_ip_addresses = []
+
+[mcp_sidecar]
+tools = [
+  "jina_read_url",
+]
+resources = []

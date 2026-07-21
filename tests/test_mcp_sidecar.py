@@ -226,7 +226,7 @@ async def test_jina_read_url_audits_errors(
 @pytest.mark.anyio
 async def test_mcp_server_exposes_html_element_tool() -> None:
     """Verify the MCP server exposes and runs the HTML element tool."""
-    server = create_mcp_server()
+    server = create_mcp_server(tool_names=("get_html_element_name",))
 
     tools = await server.list_tools()
     tool_names = {tool.name for tool in tools}
@@ -241,7 +241,7 @@ async def test_mcp_server_exposes_html_element_tool() -> None:
 @pytest.mark.anyio
 async def test_mcp_server_exposes_answer_format_resource() -> None:
     """Verify the MCP server exposes and reads the answer format resource."""
-    server = create_mcp_server()
+    server = create_mcp_server(resource_names=("answer_format",))
 
     resources = await server.list_resources()
     resource_uris = {str(resource.uri) for resource in resources}
@@ -257,7 +257,13 @@ async def test_mcp_server_exposes_answer_format_resource() -> None:
 
 def test_mcp_server_exposes_microsoft_learn_wrapper_tools() -> None:
     """Verify the sidecar exposes Microsoft Learn proxy wrapper tools."""
-    server = create_mcp_server()
+    server = create_mcp_server(
+        tool_names=(
+            "microsoft_docs_search",
+            "microsoft_docs_fetch",
+            "microsoft_code_sample_search",
+        )
+    )
 
     tools = anyio.run(server.list_tools)
     tool_names = {tool.name for tool in tools}
@@ -269,12 +275,36 @@ def test_mcp_server_exposes_microsoft_learn_wrapper_tools() -> None:
 
 def test_mcp_server_exposes_jina_reader_tool() -> None:
     """Verify the sidecar exposes the Jina Reader wrapper tool."""
-    server = create_mcp_server()
+    server = create_mcp_server(tool_names=("jina_read_url",))
 
     tools = anyio.run(server.list_tools)
     tool_names = {tool.name for tool in tools}
 
     assert "jina_read_url" in tool_names
+
+
+def test_mcp_server_exposes_nothing_by_default(monkeypatch) -> None:
+    """Verify MCP tools and resources are disabled unless explicitly configured."""
+    monkeypatch.delenv("MCP_SIDECAR_EXPOSURE_PATH", raising=False)
+    server = create_mcp_server()
+
+    tools = anyio.run(server.list_tools)
+    resources = anyio.run(server.list_resources)
+
+    assert tools == []
+    assert resources == []
+
+
+def test_mcp_server_rejects_unknown_tool() -> None:
+    """Verify unknown MCP tool names fail closed."""
+    with pytest.raises(RuntimeError, match="Unknown MCP sidecar tool"):
+        create_mcp_server(tool_names=("missing_tool",))
+
+
+def test_mcp_server_rejects_unknown_resource() -> None:
+    """Verify unknown MCP resource names fail closed."""
+    with pytest.raises(RuntimeError, match="Unknown MCP sidecar resource"):
+        create_mcp_server(resource_names=("missing_resource",))
 
 
 @pytest.mark.anyio

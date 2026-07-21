@@ -182,6 +182,9 @@ def _configuration_from_arguments(
         environment_variables=resolve_environment_variables(spec),
         local_environment_variable_names=resolve_local_environment_variable_names(spec),
         run_target=run_target,
+        enabled_capabilities=frozenset(spec.capabilities),
+        mcp_sidecar_tools=spec.mcp_sidecar_tools,
+        mcp_sidecar_resources=spec.mcp_sidecar_resources,
     )
 
 

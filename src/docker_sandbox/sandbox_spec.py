@@ -25,6 +25,7 @@ _IMAGE_REPOSITORY = "sandbox-agent/sandbox-agent"
 _SUPPORTED_SCHEMA_VERSION = 1
 _NETWORK_CAPABILITY = "network"
 _MCP_CLIENT_CAPABILITY = "mcp_client"
+_JINA_READER_CAPABILITY = "jina_reader"
 _OPENAI_CAPABILITY = "openai"
 _OPENAI_AGENTS_CAPABILITY = "openai_agents"
 _ANTHROPIC_CLAUDE_CAPABILITY = "anthropic_claude"
@@ -41,13 +42,22 @@ _SHELL_ACCESS_CAPABILITY = "shell_access"
 _SUPPORTED_KEYS = {
     "schema_version",
     "capabilities",
+    "environment_variables",
+    "mcp_sidecar",
+    "squid_proxy",
+}
+_MCP_SIDECAR_KEYS = {
+    "tools",
+    "resources",
+}
+_SQUID_PROXY_KEYS = {
     "allowed_domains",
     "allowed_ip_addresses",
-    "environment_variables",
 }
 _SUPPORTED_CAPABILITIES = {
     _NETWORK_CAPABILITY,
     _MCP_CLIENT_CAPABILITY,
+    _JINA_READER_CAPABILITY,
     _OPENAI_CAPABILITY,
     _OPENAI_AGENTS_CAPABILITY,
     _ANTHROPIC_CLAUDE_CAPABILITY,
@@ -120,6 +130,8 @@ class SandboxSpec:
     allowed_domains: tuple[str, ...] = ()
     allowed_ip_addresses: tuple[str, ...] = ()
     environment_variables: tuple[SandboxEnvironmentVariable, ...] = ()
+    mcp_sidecar_tools: tuple[str, ...] = ()
+    mcp_sidecar_resources: tuple[str, ...] = ()
 
     @property
     def image_tag(self) -> str:
@@ -142,8 +154,6 @@ class SandboxSpec:
         return {
             "schema_version": self.schema_version,
             "capabilities": list(self.capabilities),
-            "allowed_domains": list(self.allowed_domains),
-            "allowed_ip_addresses": list(self.allowed_ip_addresses),
             "environment_variables": [
                 variable.to_dict()
                 for variable in sorted(
@@ -151,6 +161,14 @@ class SandboxSpec:
                     key=lambda variable: variable.name,
                 )
             ],
+            "squid_proxy": {
+                "allowed_domains": list(self.allowed_domains),
+                "allowed_ip_addresses": list(self.allowed_ip_addresses),
+            },
+            "mcp_sidecar": {
+                "tools": list(self.mcp_sidecar_tools),
+                "resources": list(self.mcp_sidecar_resources),
+            },
         }
 
     def has_capability(self, capability: str) -> bool:
@@ -197,9 +215,9 @@ def load_sandbox_spec(path: Path) -> SandboxSpec:
         names = ", ".join(sorted(unsupported_capabilities))
         raise ValueError(f"Unsupported sandbox capability: {names}")
 
-    allowed_domains = _read_string_tuple(data, "allowed_domains")
-    allowed_ip_addresses = _read_string_tuple(data, "allowed_ip_addresses")
+    allowed_domains, allowed_ip_addresses = _read_squid_proxy(data)
     environment_variables = _read_environment_variables(data)
+    mcp_sidecar_tools, mcp_sidecar_resources = _read_mcp_sidecar(data)
     _validate_network_settings(capabilities, allowed_domains, allowed_ip_addresses)
 
     return SandboxSpec(
@@ -208,6 +226,8 @@ def load_sandbox_spec(path: Path) -> SandboxSpec:
         allowed_domains=allowed_domains,
         allowed_ip_addresses=allowed_ip_addresses,
         environment_variables=environment_variables,
+        mcp_sidecar_tools=mcp_sidecar_tools,
+        mcp_sidecar_resources=mcp_sidecar_resources,
     )
 
 
@@ -484,6 +504,40 @@ def _read_environment_variables(
     return tuple(variables)
 
 
+def _read_mcp_sidecar(
+    data: dict[str, object],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    value = data.get("mcp_sidecar", {})
+    if not isinstance(value, dict):
+        raise ValueError("mcp_sidecar must be a table.")
+
+    unknown_keys = set(value) - _MCP_SIDECAR_KEYS
+    if unknown_keys:
+        names = ", ".join(sorted(unknown_keys))
+        raise ValueError(f"Unsupported mcp_sidecar key: {names}")
+
+    tools = _read_string_tuple(value, "tools")
+    resources = _read_string_tuple(value, "resources")
+    return tools, resources
+
+
+def _read_squid_proxy(
+    data: dict[str, object],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    value = data.get("squid_proxy", {})
+    if not isinstance(value, dict):
+        raise ValueError("squid_proxy must be a table.")
+
+    unknown_keys = set(value) - _SQUID_PROXY_KEYS
+    if unknown_keys:
+        names = ", ".join(sorted(unknown_keys))
+        raise ValueError(f"Unsupported squid_proxy key: {names}")
+
+    allowed_domains = _read_string_tuple(value, "allowed_domains")
+    allowed_ip_addresses = _read_string_tuple(value, "allowed_ip_addresses")
+    return allowed_domains, allowed_ip_addresses
+
+
 def _read_environment_variable(
     entry: dict[str, object],
 ) -> SandboxEnvironmentVariable:
@@ -551,6 +605,8 @@ def _validate_network_settings(
         )
     if _MCP_CLIENT_CAPABILITY in capabilities and not has_network:
         raise ValueError("The mcp_client capability requires the network capability.")
+    if _JINA_READER_CAPABILITY in capabilities and not has_network:
+        raise ValueError("The jina_reader capability requires the network capability.")
 
     for domain in allowed_domains:
         _validate_domain_allowlist_entry(domain)

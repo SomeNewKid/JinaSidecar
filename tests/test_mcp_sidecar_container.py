@@ -23,6 +23,7 @@ from docker_sandbox.sandbox_container import (
     _start_jina_reader,
     _wait_for_jina_reader_ready,
     _write_jina_reader_logs,
+    _write_mcp_sidecar_exposure,
     _write_mcp_sidecar_logs,
 )
 
@@ -53,7 +54,7 @@ def test_mcp_sidecar_container_name_is_omitted_without_network() -> None:
 
 def test_jina_reader_container_name_is_created_for_agent_network_runs() -> None:
     """Verify agent runs with a network gateway get a Jina Reader container."""
-    configuration = _create_network_configuration()
+    configuration = _create_jina_reader_configuration()
 
     container_name = _build_jina_reader_container_name(
         configuration,
@@ -66,6 +67,18 @@ def test_jina_reader_container_name_is_created_for_agent_network_runs() -> None:
 def test_jina_reader_container_name_is_omitted_without_network() -> None:
     """Verify no-network runs do not get a Jina Reader container."""
     configuration = _create_minimal_configuration()
+
+    container_name = _build_jina_reader_container_name(
+        configuration,
+        "2026-07-20-16-00-00",
+    )
+
+    assert container_name is None
+
+
+def test_jina_reader_container_name_is_omitted_without_capability() -> None:
+    """Verify network access alone does not get a Jina Reader container."""
+    configuration = _create_network_configuration()
 
     container_name = _build_jina_reader_container_name(
         configuration,
@@ -107,9 +120,16 @@ def test_mcp_sidecar_run_command_uses_internal_network_and_proxy() -> None:
     assert (
         "MCP_SIDECAR_AUDIT_LOG_PATH=/mcp-sidecar-output/mcp-sidecar-tool-calls.jsonl"
     ) in _option_values(command, "--env")
+    assert (
+        "MCP_SIDECAR_EXPOSURE_PATH=/mcp-sidecar-config/mcp-sidecar-exposure.json"
+    ) in _option_values(command, "--env")
     assert _option_values(command, "--mount") == [
         "type=bind,source=src\\mcp_sidecar,target=/opt/mcp-sidecar/mcp_sidecar,readonly",
         ("type=bind,source=.docker_sandbox\\runs\\run-1,target=/mcp-sidecar-output"),
+        (
+            "type=bind,source=.docker_sandbox\\runs\\run-1\\mcp-sidecar-exposure.json,"
+            "target=/mcp-sidecar-config/mcp-sidecar-exposure.json,readonly"
+        ),
     ]
     assert command[-8:] == [
         "mcp-sidecar:dev",
@@ -182,7 +202,7 @@ def test_mcp_sidecar_cleanup_removes_sidecar_before_network_cleanup() -> None:
 
 def test_jina_reader_cleanup_removes_reader_before_network_cleanup() -> None:
     """Verify Jina Reader cleanup removes the reader container."""
-    configuration = _create_network_configuration()
+    configuration = _create_jina_reader_configuration()
 
     cleanup_commands = _build_jina_reader_cleanup_commands(
         configuration,
@@ -267,12 +287,30 @@ def test_write_mcp_sidecar_logs_persists_debug_artifacts(
     }
 
 
+def test_write_mcp_sidecar_exposure_persists_config(tmp_path: Path) -> None:
+    """Verify MCP sidecar exposure config is persisted as a run artifact."""
+    configuration = _create_network_configuration()
+    configuration = replace(
+        configuration,
+        mcp_sidecar_tools=("jina_read_url",),
+        mcp_sidecar_resources=("answer_format",),
+    )
+
+    _write_mcp_sidecar_exposure(configuration, tmp_path)
+
+    exposure = json.loads((tmp_path / "mcp-sidecar-exposure.json").read_text())
+    assert exposure == {
+        "tools": ["jina_read_url"],
+        "resources": ["answer_format"],
+    }
+
+
 def test_write_jina_reader_logs_persists_debug_artifacts(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
     """Verify Jina Reader logs are persisted as text and metadata artifacts."""
-    configuration = _create_network_configuration()
+    configuration = _create_jina_reader_configuration()
 
     def fake_run(
         command: list[str],
@@ -311,7 +349,7 @@ def test_start_jina_reader_persists_start_results(
     monkeypatch,
 ) -> None:
     """Verify Jina Reader startup command results are persisted for debugging."""
-    configuration = _create_network_configuration()
+    configuration = _create_jina_reader_configuration()
 
     def fake_run(
         command: list[str],
@@ -364,7 +402,7 @@ def test_wait_for_jina_reader_ready_persists_two_phase_results(
     monkeypatch,
 ) -> None:
     """Verify Jina Reader readiness writes TCP and fetch probe results."""
-    configuration = _create_network_configuration()
+    configuration = _create_jina_reader_configuration()
     calls = []
     sleeps = []
 
@@ -448,6 +486,14 @@ def _create_network_configuration() -> DockerConfiguration:
         build_context=Path("."),
         guest_user="sandbox",
         profile=profile,
+    )
+
+
+def _create_jina_reader_configuration() -> DockerConfiguration:
+    configuration = _create_network_configuration()
+    return replace(
+        configuration,
+        enabled_capabilities=frozenset({"jina_reader"}),
     )
 
 

@@ -1,26 +1,28 @@
 # JinaSidecar
 
-McpSidecar is a Python command-line project for running an OpenAI Agents SDK
-workload inside a hardened, disposable Docker sandbox with a colocated MCP
-server sidecar.
+JinaSidecar is a Python command-line project for running an OpenAI Agents SDK
+workload inside a hardened, disposable Docker sandbox with colocated sidecar
+containers.
 
-The project started from the sibling SandboxAgent repository, but changes the
-topology so the AI agent container is complemented by:
+The current topology combines:
 
-- a Squid proxy container that controls network egress
-- an MCP server container that exposes local MCP tools and resources
-- a Docker internal network that lets the agent call the MCP sidecar without
-  exposing the sidecar directly to the host
+- a sandboxed AI agent container
+- a Squid proxy sidecar that controls network egress
+- a Jina Reader sidecar that fetches and converts web pages or documents into
+  readable Markdown-like text
+- an MCP server sidecar that exposes only the tools and resources declared in
+  `sandbox_spec.toml`
+- a Docker internal network that lets containers communicate without exposing
+  sidecars directly to the host
 
 > [!WARNING]
-> This is an experimental sandboxing and MCP-sidecar project and should not be
-> treated as a finished security model.
+> This is an experimental sandboxing and sidecar orchestration project. It is a
+> learning and hardening exercise, not a finished security model.
 
-The current workload uses the OpenAI Agents SDK to answer a Microsoft Learn
-code-sample question. The agent reads a local answer-format resource from the
-MCP sidecar, calls a Microsoft Learn code-sample search tool through that same
-sidecar, saves the final answer as `answer.txt`, and prints the answer to
-stdout.
+The current sample workload asks the agent to read two Nibblon pages through the
+local Jina Reader MCP tool, summarize what the page at
+`https://www.nibblon.com/movies/10` provides, save that summary to `answer.txt`,
+and print the same summary to stdout.
 
 ## Current Workflow
 
@@ -30,23 +32,28 @@ Run the project from the repository root:
 .\.venv\Scripts\python.exe -m sandbox_agent
 ```
 
-The host-side command loads `src/sandbox_agent/sandbox_spec.toml`, generates a
-Dockerfile and low-level Docker profile from that spec, builds or reuses a
-hash-tagged Docker image for the agent, builds or reuses the MCP sidecar image,
-creates a per-run Docker network, starts the Squid proxy container, starts the
-MCP sidecar container, starts a disposable agent container, streams the agent's
-stdout and stderr to the terminal, persists artifacts, and then removes the
-disposable containers and network.
+The host-side command:
+
+1. Loads `src/sandbox_agent/sandbox_spec.toml`.
+2. Generates a Dockerfile and low-level Docker profile from the spec.
+3. Builds or reuses a hash-tagged Docker image for the agent.
+4. Builds or reuses the MCP sidecar image.
+5. Creates a per-run Docker internal network.
+6. Starts Squid when the `network` capability is declared.
+7. Starts Jina Reader when the `jina_reader` capability is declared.
+8. Starts the MCP sidecar and exposes only declared MCP tools/resources.
+9. Runs the disposable agent container.
+10. Streams stdout/stderr, persists artifacts, and removes disposable containers
+    and the Docker network.
 
 Inside the agent container, Sandbox Agent:
 
 1. Creates an OpenAI Agents SDK agent.
-2. Reads the MCP resource `mcp-sidecar://instructions/answer-format.md`.
-3. Calls the MCP tool `microsoft_code_sample_search` with `language="csharp"`.
-4. Answers how an instance of `HttpClient` should be obtained when using C# and
-   .NET 8.
-5. Saves the exact answer text to `/sandbox-output/answer.txt`.
-6. Prints the same answer text to stdout.
+2. Calls the MCP tool `jina_read_url` for `https://www.nibblon.com/`.
+3. Calls the same tool for `https://www.nibblon.com/movies/10`.
+4. Uses both returned documents to write a concise summary of the content page.
+5. Saves the exact summary text to `/sandbox-output/answer.txt`.
+6. Prints the same summary text to stdout.
 
 Run artifacts are written under `.docker_sandbox/runs/run-*`.
 
@@ -59,21 +66,38 @@ schema_version = 1
 capabilities = [
   "network",
   "mcp_client",
+  "jina_reader",
   "openai_agents",
 ]
+
+[squid_proxy]
 allowed_domains = [
   ".example.com",
   ".gov.uk",
-  ".microsoft.com"
+  ".microsoft.com",
+  ".nibblon.com"
 ]
 allowed_ip_addresses = []
+
+[mcp_sidecar]
+tools = [
+  "jina_read_url",
+]
+resources = []
 ```
 
-The design rule is that capabilities soften the sandbox only when necessary.
-Unknown keys and unsupported capability values fail closed.
+The design rule is that the sandbox starts minimal, and every softened boundary
+must be declared. Unknown top-level keys, unknown table keys, and unsupported
+capability values fail closed.
 
-`allowed_domains` and `allowed_ip_addresses` refine the `network` capability.
-They do not enable networking by themselves.
+`[squid_proxy]` owns the egress allowlist used by the Squid sidecar. The
+allowlists refine the `network` capability; they do not enable networking by
+themselves.
+
+`[mcp_sidecar]` owns MCP exposure. Tools and resources are disabled unless their
+server-side names are explicitly listed. For example, exposing
+`"jina_read_url"` makes that MCP tool visible; omitting it keeps the tool
+dormant even though its implementation exists in `mcp_sidecar`.
 
 Environment variables can be declared explicitly:
 
@@ -99,16 +123,71 @@ system knows the provider convention.
 The current workload uses these capabilities:
 
 - `network`: enables the Squid egress gateway. Network access is default-deny
-  unless domains or IP addresses are allowed by the resolved profile.
+  except for domains and IP addresses allowed by `[squid_proxy]`, plus provider
+  domains added by declared provider capabilities.
 - `mcp_client`: installs the Python MCP client package in the agent image and
-  requires the `network` capability.
+  requires `network`.
+- `jina_reader`: starts the Jina Reader sidecar on the internal Docker network
+  and requires `network`. This capability is independent of `mcp_client`.
 - `openai_agents`: installs `openai-agents`, requires `network`, adds
   `.openai.com`, and forwards `OPENAI_API_KEY` from the host.
 
-The MCP sidecar itself is started by the host-side Docker harness when running
-the `sandbox_agent` workload with a network gateway.
+## Sidecars
 
-## MCP Sidecar
+### Squid Proxy
+
+The Squid sidecar runs with the network alias `egress-gateway` and listens on
+port `3128`. Its generated `squid.conf` is written into the run artifact
+directory.
+
+Containers that need outbound network access receive proxy environment
+variables pointing at Squid:
+
+```text
+HTTP_PROXY=http://egress-gateway:3128
+HTTPS_PROXY=http://egress-gateway:3128
+```
+
+### Jina Reader
+
+Jina Reader uses the published image:
+
+```text
+ghcr.io/jina-ai/reader:oss
+```
+
+The Docker harness starts it only when `jina_reader` is declared in
+`capabilities`. It is attached to the internal Docker network with the alias
+`jina-reader` and receives Squid proxy settings so its outbound fetches are
+controlled by the egress gateway.
+
+The MCP sidecar receives:
+
+```text
+JINA_READER_URL=http://jina-reader:8081
+```
+
+The Jina MCP tool calls Reader's URL-prefix route. A request for:
+
+```text
+https://example.com/page
+```
+
+is sent to Reader as:
+
+```text
+http://jina-reader:8081/https://example.com/page
+```
+
+The harness performs a two-phase readiness check before the agent runs:
+
+1. TCP readiness against the Reader container port.
+2. A Reader fetch probe through the service.
+
+Readiness results are persisted as
+`jina-reader-readiness-results.json`.
+
+### MCP Sidecar
 
 The sidecar package can run directly:
 
@@ -116,40 +195,39 @@ The sidecar package can run directly:
 .\.venv\Scripts\python.exe -m mcp_sidecar --host 0.0.0.0 --port 8000
 ```
 
-By default it uses streamable HTTP on port `8000`. The Docker harness starts it
-on the internal Docker network with the alias `mcp-sidecar`, and passes this
-connection string into the agent container:
+When launched by the Docker harness, it runs on the internal network with the
+alias `mcp-sidecar`, and the agent receives:
 
 ```text
 MCP_SIDECAR_URL=http://mcp-sidecar:8000/mcp
 ```
 
-The sidecar currently exposes these MCP tools:
+The MCP sidecar reads an exposure file generated from `[mcp_sidecar]`. With no
+declared tools or resources, it exposes nothing. Unknown exposure names fail
+closed at server startup.
 
-- `get_html_element_name`: returns a hard-coded HTML element name used by an
-  earlier sample workload.
-- `microsoft_docs_search`: proxies Microsoft Learn documentation search.
-- `microsoft_docs_fetch`: proxies Microsoft Learn documentation fetch.
-- `microsoft_code_sample_search`: proxies Microsoft Learn code sample search.
+Implemented MCP tools include:
 
-The sidecar currently exposes this MCP resource:
+- `get_html_element_name`: returns a configured HTML element name for legacy
+  sample tasks.
+- `microsoft_docs_search`: searches official Microsoft Learn documentation.
+- `microsoft_docs_fetch`: fetches a selected Microsoft Learn documentation page
+  as Markdown text.
+- `microsoft_code_sample_search`: searches official Microsoft Learn code
+  samples.
+- `jina_read_url`: fetches a fully-qualified `http` or `https` URL through the
+  local Jina Reader sidecar and returns readable Markdown-like content.
 
-- `mcp-sidecar://instructions/answer-format.md`: a Markdown answer format that
-  the agent must read before composing its final answer.
+Implemented MCP resources include:
+
+- `answer_format`: exposes
+  `mcp-sidecar://instructions/answer-format.md` as a Markdown answer-format
+  resource for tasks that opt into that format.
 
 The Microsoft wrapper tools call the public Microsoft Learn MCP endpoint:
 
 ```text
 https://learn.microsoft.com/api/mcp
-```
-
-When the sidecar is started by the Docker harness, it receives proxy environment
-variables so its outbound HTTP and HTTPS traffic goes through the Squid gateway:
-
-```text
-HTTP_PROXY=http://egress-gateway:3128
-HTTPS_PROXY=http://egress-gateway:3128
-NO_PROXY=localhost,127.0.0.1,mcp-sidecar
 ```
 
 The MCP sidecar Docker image uses `python:3.12-slim` and installs the `mcp`
@@ -168,7 +246,14 @@ A successful run directory contains files similar to:
   config.json
   gateway-logs.json
   gateway-start-results.json
+  jina-reader-logs.json
+  jina-reader-metadata.json
+  jina-reader-readiness-results.json
+  jina-reader-start-results.json
+  jina-reader-stderr.txt
+  jina-reader-stdout.txt
   landlock-policy.json
+  mcp-sidecar-exposure.json
   mcp-sidecar-logs.json
   mcp-sidecar-metadata.json
   mcp-sidecar-start-results.json
@@ -188,15 +273,14 @@ A successful run directory contains files similar to:
 contains the same answer as printed by the in-container process. `stderr.txt`
 should normally be empty.
 
-`mcp-sidecar-tool-calls.jsonl` is the sidecar audit log. It records MCP resource
-reads and tool calls, including arguments, success or failure, and a short
-result preview. A successful current run should include a `resource` record for
-`mcp-sidecar://instructions/answer-format.md` and a `tool` record for
-`microsoft_code_sample_search`.
+`mcp-sidecar-tool-calls.jsonl` is the sidecar audit log. It records MCP tool and
+resource calls, including inputs, success or failure, result length, and a short
+preview. Full fetched documents are not written to the audit log.
 
-The repository also includes `ARCHITECTURE.png`, a static infographic showing
-the current host, Docker network, Squid proxy, MCP sidecar, AI agent container,
-Microsoft Learn endpoint, and artifact flow.
+For the current workload, a successful run should include `jina_read_url` calls
+for both Nibblon URLs and Jina Reader artifacts showing that the Reader
+container started, became ready, and fetched through the Squid-controlled
+network path.
 
 ## Sandbox Probes
 
@@ -222,8 +306,8 @@ for troubleshooting, run:
 - `OPENAI_API_KEY` in the host environment for the OpenAI Agents SDK workload.
 - Network access during image builds to download Python packages and Docker base
   images.
-- Network access during runs to allowed model-provider and Microsoft Learn
-  endpoints through the Squid gateway.
+- Network access during runs to allowed model-provider and page-fetch endpoints
+  through the Squid gateway.
 
 Docker image builds can take several minutes the first time an image is created.
 
@@ -260,13 +344,13 @@ The project has four main packages:
 - `sandbox_agent`: the in-container workload. It owns the OpenAI Agents SDK
   prompt, tool adapters, MCP client calls into the sidecar, and answer saving.
 - `mcp_sidecar`: the MCP server container workload. It owns local MCP resources,
-  local MCP tools, Microsoft Learn proxy tools, streamable HTTP server setup,
-  and sidecar audit logging.
-- `docker_sandbox`: the host/container harness copied and adapted from the
-  sibling sandbox projects. It owns sandbox spec loading, Dockerfile generation,
-  profile resolution, image creation, Docker local network creation, Squid
-  gateway setup, MCP sidecar startup, disposable agent container execution,
-  artifact persistence, and teardown.
+  local MCP tools, Microsoft Learn proxy tools, Jina Reader client logic,
+  streamable HTTP server setup, and sidecar audit logging.
+- `docker_sandbox`: the host/container harness copied and adapted from sibling
+  sandbox projects. It owns sandbox spec loading, Dockerfile generation, profile
+  resolution, image creation, Docker local network creation, Squid gateway
+  setup, Jina Reader startup, MCP sidecar startup, disposable agent container
+  execution, artifact persistence, and teardown.
 - `sandbox_tester`: the copied probe suite used by `--test-sandbox` to produce
   `report.json` for comparing sandbox behavior over time.
 
@@ -290,15 +374,19 @@ Docker host
           |     MCP_SIDECAR_URL=http://mcp-sidecar:8000/mcp
           |
           +-- mcp-sidecar-* container
+          |     JINA_READER_URL=http://jina-reader:8081
+          |     HTTP_PROXY=http://egress-gateway:3128
+          |
+          +-- jina-reader-* container
           |     HTTP_PROXY=http://egress-gateway:3128
           |
           +-- squid proxy container
                 network alias: egress-gateway
 ```
 
-The agent container does not call the Microsoft Learn MCP endpoint directly.
-It calls the local MCP sidecar, and the sidecar performs the upstream Microsoft
-Learn MCP call through Squid.
+The agent container does not fetch Nibblon directly. It calls the local MCP
+sidecar, the MCP sidecar calls local Jina Reader, and Jina Reader fetches the
+target pages through Squid.
 
 ## Project Structure
 
@@ -318,8 +406,8 @@ src/mcp_sidecar/
   audit.py                     JSONL audit logging for resources and tools
   cli.py                       MCP sidecar command-line entry point
   resources.py                 Local MCP resources
-  server.py                    FastMCP server construction
-  tools.py                     Local and Microsoft Learn proxy tools
+  server.py                    FastMCP server construction and exposure registry
+  tools.py                     Local, Microsoft Learn, and Jina Reader tools
   dockerfile/Dockerfile        MCP sidecar image definition
 
 src/docker_sandbox/
@@ -355,11 +443,11 @@ scripts/
 
 ## Notes
 
-McpSidecar is a learning and hardening exercise, not a security proof. The
+JinaSidecar is a learning and hardening exercise, not a security proof. The
 container policy reduces accidental host exposure and makes required capability
 softening visible, but Docker, Landlock, seccomp, Squid, MCP tool boundaries,
-and Python runtime guards should not be interpreted as a complete isolation
-guarantee.
+Jina Reader behavior, and Python runtime guards should not be interpreted as a
+complete isolation guarantee.
 
 Generated content can vary between runs because it is model-generated. Model API
 calls may incur usage costs.
@@ -367,16 +455,15 @@ calls may incur usage costs.
 Run artifacts under `.docker_sandbox/runs` are ignored by Git.
 
 The Microsoft Learn MCP endpoint is treated as an upstream third-party MCP
-server. The local sidecar currently proxies selected tools from that endpoint;
-future versions may add authenticated upstream MCP servers or host-local
-resources.
+server. The local sidecar currently proxies selected tools from that endpoint.
 
 ## Third-Party Notices
 
 This project uses third-party packages including `mcp`, `openai`,
 `openai-agents`, and `pillow`. It also uses Docker images such as
-`python:3.12-slim` for the MCP sidecar and `ubuntu/squid:latest` for the Squid
-gateway. See each package and image license metadata for details.
+`python:3.12-slim` for the agent and MCP sidecar, `ubuntu/squid:latest` for the
+Squid gateway, and `ghcr.io/jina-ai/reader:oss` for the Jina Reader sidecar. See
+each package and image license metadata for details.
 
 ## License
 
