@@ -1,0 +1,12 @@
+schema_version = 1
+capabilities = [
+  "network",
+  "mcp_client",
+  "openai_agents",
+]
+allowed_domains = [
+  ".example.com",
+  ".gov.uk",
+  ".microsoft.com"
+]
+allowed_ip_addresses = []

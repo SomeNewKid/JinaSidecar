@@ -1,0 +1,226 @@
+"""Tests for the MCP sidecar package."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, cast
+
+import anyio
+import pytest
+
+from mcp_sidecar.cli import _parse_arguments
+from mcp_sidecar.resources import ANSWER_FORMAT_RESOURCE_URI, get_answer_format
+from mcp_sidecar.server import create_mcp_server
+from mcp_sidecar.tools import (
+    get_html_element_name,
+    microsoft_code_sample_search,
+    microsoft_docs_fetch,
+    microsoft_docs_search,
+)
+
+
+def test_get_html_element_name_returns_table() -> None:
+    """Verify the initial MCP tool returns the expected element."""
+    assert get_html_element_name() == "<table>"
+
+
+def test_get_html_element_name_writes_audit_record(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Verify local sidecar tool calls are written to the audit log."""
+    audit_log_path = tmp_path / "mcp-sidecar-tool-calls.jsonl"
+    monkeypatch.setenv("MCP_SIDECAR_AUDIT_LOG_PATH", str(audit_log_path))
+
+    assert get_html_element_name() == "<table>"
+
+    records = _read_jsonl(audit_log_path)
+    assert records[0]["tool"] == "get_html_element_name"
+    assert records[0]["arguments"] == {}
+    assert records[0]["success"] is True
+    assert records[0]["result_preview"] == "<table>"
+
+
+def test_get_answer_format_writes_audit_record(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Verify sidecar resource reads are written to the audit log."""
+    audit_log_path = tmp_path / "mcp-sidecar-tool-calls.jsonl"
+    monkeypatch.setenv("MCP_SIDECAR_AUDIT_LOG_PATH", str(audit_log_path))
+
+    answer_format = get_answer_format()
+
+    records = _read_jsonl(audit_log_path)
+    assert "## Recommended Approach" in answer_format
+    assert records[0]["type"] == "resource"
+    assert records[0]["resource"] == ANSWER_FORMAT_RESOURCE_URI
+    assert records[0]["arguments"] == {}
+    assert records[0]["success"] is True
+    assert "## Recommended Approach" in str(records[0]["result_preview"])
+
+
+@pytest.mark.anyio
+async def test_mcp_server_exposes_html_element_tool() -> None:
+    """Verify the MCP server exposes and runs the HTML element tool."""
+    server = create_mcp_server()
+
+    tools = await server.list_tools()
+    tool_names = {tool.name for tool in tools}
+    result = await server.call_tool("get_html_element_name", {})
+    content_blocks, structured_content = cast(tuple[list[Any], dict[str, str]], result)
+
+    assert "get_html_element_name" in tool_names
+    assert content_blocks[0].text == "<table>"
+    assert structured_content == {"result": "<table>"}
+
+
+@pytest.mark.anyio
+async def test_mcp_server_exposes_answer_format_resource() -> None:
+    """Verify the MCP server exposes and reads the answer format resource."""
+    server = create_mcp_server()
+
+    resources = await server.list_resources()
+    resource_uris = {str(resource.uri) for resource in resources}
+    result = await server.read_resource(ANSWER_FORMAT_RESOURCE_URI)
+    contents = list(result)
+    content = contents[0].content
+
+    assert ANSWER_FORMAT_RESOURCE_URI in resource_uris
+    assert isinstance(content, str)
+    assert "## Recommended Approach" in content
+    assert contents[0].mime_type == "text/markdown"
+
+
+def test_mcp_server_exposes_microsoft_learn_wrapper_tools() -> None:
+    """Verify the sidecar exposes Microsoft Learn proxy wrapper tools."""
+    server = create_mcp_server()
+
+    tools = anyio.run(server.list_tools)
+    tool_names = {tool.name for tool in tools}
+
+    assert "microsoft_docs_search" in tool_names
+    assert "microsoft_docs_fetch" in tool_names
+    assert "microsoft_code_sample_search" in tool_names
+
+
+@pytest.mark.anyio
+async def test_microsoft_docs_search_calls_upstream_tool(monkeypatch) -> None:
+    """Verify Microsoft docs search forwards to the upstream MCP tool."""
+    calls = []
+
+    async def fake_call(tool_name: str, arguments: dict[str, str]) -> str:
+        calls.append((tool_name, arguments))
+        return "search result"
+
+    monkeypatch.setattr("mcp_sidecar.tools._call_microsoft_learn_tool", fake_call)
+
+    assert await microsoft_docs_search("azure functions") == "search result"
+    assert calls == [("microsoft_docs_search", {"query": "azure functions"})]
+
+
+@pytest.mark.anyio
+async def test_microsoft_docs_search_writes_audit_record(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Verify Microsoft wrapper calls are written to the audit log."""
+    audit_log_path = tmp_path / "mcp-sidecar-tool-calls.jsonl"
+
+    async def fake_call(tool_name: str, arguments: dict[str, str]) -> str:
+        _ = tool_name
+        _ = arguments
+        return "search result"
+
+    monkeypatch.setenv("MCP_SIDECAR_AUDIT_LOG_PATH", str(audit_log_path))
+    monkeypatch.setattr("mcp_sidecar.tools._call_microsoft_learn_tool", fake_call)
+
+    assert await microsoft_docs_search("azure functions") == "search result"
+
+    records = _read_jsonl(audit_log_path)
+    assert records[0]["tool"] == "microsoft_docs_search"
+    assert records[0]["arguments"] == {"query": "azure functions"}
+    assert records[0]["success"] is True
+    assert records[0]["result_preview"] == "search result"
+
+
+@pytest.mark.anyio
+async def test_microsoft_docs_search_audits_errors(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Verify failed Microsoft wrapper calls are written to the audit log."""
+    audit_log_path = tmp_path / "mcp-sidecar-tool-calls.jsonl"
+
+    async def fake_call(tool_name: str, arguments: dict[str, str]) -> str:
+        _ = tool_name
+        _ = arguments
+        raise RuntimeError("upstream failed")
+
+    monkeypatch.setenv("MCP_SIDECAR_AUDIT_LOG_PATH", str(audit_log_path))
+    monkeypatch.setattr("mcp_sidecar.tools._call_microsoft_learn_tool", fake_call)
+
+    with pytest.raises(RuntimeError, match="upstream failed"):
+        await microsoft_docs_search("azure functions")
+
+    records = _read_jsonl(audit_log_path)
+    assert records[0]["tool"] == "microsoft_docs_search"
+    assert records[0]["arguments"] == {"query": "azure functions"}
+    assert records[0]["success"] is False
+    assert records[0]["error_type"] == "RuntimeError"
+    assert records[0]["error"] == "upstream failed"
+
+
+@pytest.mark.anyio
+async def test_microsoft_docs_fetch_calls_upstream_tool(monkeypatch) -> None:
+    """Verify Microsoft docs fetch forwards to the upstream MCP tool."""
+    calls = []
+
+    async def fake_call(tool_name: str, arguments: dict[str, str]) -> str:
+        calls.append((tool_name, arguments))
+        return "markdown"
+
+    monkeypatch.setattr("mcp_sidecar.tools._call_microsoft_learn_tool", fake_call)
+
+    result = await microsoft_docs_fetch("https://learn.microsoft.com/test")
+
+    assert result == "markdown"
+    assert calls == [
+        ("microsoft_docs_fetch", {"url": "https://learn.microsoft.com/test"})
+    ]
+
+
+@pytest.mark.anyio
+async def test_microsoft_code_sample_search_calls_upstream_tool(monkeypatch) -> None:
+    """Verify Microsoft code search forwards query and language upstream."""
+    calls = []
+
+    async def fake_call(tool_name: str, arguments: dict[str, str]) -> str:
+        calls.append((tool_name, arguments))
+        return "code result"
+
+    monkeypatch.setattr("mcp_sidecar.tools._call_microsoft_learn_tool", fake_call)
+
+    result = await microsoft_code_sample_search("blob storage", "python")
+
+    assert result == "code result"
+    assert calls == [
+        (
+            "microsoft_code_sample_search",
+            {"query": "blob storage", "language": "python"},
+        )
+    ]
+
+
+def test_parse_arguments_defaults_to_streamable_http() -> None:
+    """Verify the sidecar defaults to an HTTP transport for containers."""
+    arguments = _parse_arguments([])
+
+    assert arguments.transport == "streamable-http"
+    assert arguments.host == "0.0.0.0"
+    assert arguments.port == 8000
+
+
+def _read_jsonl(path: Path) -> list[dict[str, object]]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
