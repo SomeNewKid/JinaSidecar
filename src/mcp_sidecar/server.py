@@ -7,6 +7,7 @@ from mcp.server.fastmcp import FastMCP
 from .resources import ANSWER_FORMAT_RESOURCE_URI, get_answer_format
 from .tools import (
     get_html_element_name,
+    jina_read_url,
     microsoft_code_sample_search,
     microsoft_docs_fetch,
     microsoft_docs_search,
@@ -40,6 +41,10 @@ def create_mcp_server(host: str = "0.0.0.0", port: int = 8000) -> FastMCP:
         name="microsoft_code_sample_search",
         description="Search official Microsoft Learn code samples.",
     )(microsoft_code_sample_search)
+    server.tool(
+        name="jina_read_url",
+        description="Read a fully-qualified URL with the local Jina Reader sidecar.",
+    )(jina_read_url)
     server.resource(
         uri=ANSWER_FORMAT_RESOURCE_URI,
         name="answer_format",

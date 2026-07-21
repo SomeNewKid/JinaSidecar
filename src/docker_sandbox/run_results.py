@@ -41,6 +41,9 @@ def _create_metadata_data(result: DockerRunResult) -> dict[str, object]:
         "mcp_sidecar_container_name": result.mcp_sidecar_container_name,
         "mcp_sidecar_commands": result.mcp_sidecar_commands,
         "mcp_sidecar_cleanup_commands": result.mcp_sidecar_cleanup_commands,
+        "jina_reader_container_name": result.jina_reader_container_name,
+        "jina_reader_commands": result.jina_reader_commands,
+        "jina_reader_cleanup_commands": result.jina_reader_cleanup_commands,
     }
 
 

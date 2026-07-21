@@ -14,6 +14,7 @@ _MCP_HTML_ELEMENT_TOOL_NAME = "get_html_element_name"
 _MCP_MICROSOFT_DOCS_SEARCH_TOOL_NAME = "microsoft_docs_search"
 _MCP_MICROSOFT_DOCS_FETCH_TOOL_NAME = "microsoft_docs_fetch"
 _MCP_MICROSOFT_CODE_SAMPLE_SEARCH_TOOL_NAME = "microsoft_code_sample_search"
+_MCP_JINA_READ_URL_TOOL_NAME = "jina_read_url"
 _MCP_ANSWER_FORMAT_RESOURCE_URI = "mcp-sidecar://instructions/answer-format.md"
 _HTML5_ELEMENTS = frozenset(
     {
@@ -162,6 +163,11 @@ def microsoft_code_sample_search(query: str, language: str | None = None) -> str
         _MCP_MICROSOFT_CODE_SAMPLE_SEARCH_TOOL_NAME,
         arguments,
     )
+
+
+def jina_read_url(url: str) -> str:
+    """Read a fully-qualified URL through the Jina Reader sidecar."""
+    return _call_mcp_sidecar_tool(_MCP_JINA_READ_URL_TOOL_NAME, {"url": url})
 
 
 def get_answer_format() -> str:

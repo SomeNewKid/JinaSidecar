@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Mapping, Set
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
@@ -52,6 +53,12 @@ _MCP_SIDECAR_STDOUT_FILE_NAME = "mcp-sidecar-stdout.txt"
 _MCP_SIDECAR_STDERR_FILE_NAME = "mcp-sidecar-stderr.txt"
 _MCP_SIDECAR_METADATA_FILE_NAME = "mcp-sidecar-metadata.json"
 _MCP_SIDECAR_TOOL_CALLS_FILE_NAME = "mcp-sidecar-tool-calls.jsonl"
+_JINA_READER_START_RESULTS_FILE_NAME = "jina-reader-start-results.json"
+_JINA_READER_LOG_FILE_NAME = "jina-reader-logs.json"
+_JINA_READER_STDOUT_FILE_NAME = "jina-reader-stdout.txt"
+_JINA_READER_STDERR_FILE_NAME = "jina-reader-stderr.txt"
+_JINA_READER_METADATA_FILE_NAME = "jina-reader-metadata.json"
+_JINA_READER_READINESS_RESULTS_FILE_NAME = "jina-reader-readiness-results.json"
 _DENIED_EXECUTABLE_SOURCE_DIRECTORY = "denied-executables"
 _READONLY_PERSISTENCE_SOURCE_DIRECTORY = "readonly-persistence"
 _DESKTOP_AUTOMATION_ENVIRONMENT_NAMES = (
@@ -84,6 +91,13 @@ _MCP_SIDECAR_PORT = 8000
 _MCP_SIDECAR_URL_ENVIRONMENT_VARIABLE = "MCP_SIDECAR_URL"
 _MCP_SIDECAR_AUDIT_LOG_PATH_ENVIRONMENT_VARIABLE = "MCP_SIDECAR_AUDIT_LOG_PATH"
 _MCP_SIDECAR_OUTPUT_DIRECTORY = "/mcp-sidecar-output"
+_JINA_READER_IMAGE_NAME = "ghcr.io/jina-ai/reader:oss"
+_JINA_READER_CONTAINER_NAME_PREFIX = "jina-reader"
+_JINA_READER_ALIAS = "jina-reader"
+_JINA_READER_PORT = 8081
+_JINA_READER_URL_ENVIRONMENT_VARIABLE = "JINA_READER_URL"
+_JINA_READER_READINESS_URL = "https://example.com"
+_JINA_READER_READINESS_INTERVALS_SECONDS = (0.0, 1.0, 2.0, 4.0, 8.0, 16.0)
 
 
 @dataclass(frozen=True)
@@ -107,6 +121,10 @@ def run_sandbox_container(
     container_name = f"{_CONTAINER_NAME_PREFIX}-{timestamp}"
     gateway_container_name = _build_gateway_container_name(configuration, timestamp)
     mcp_sidecar_container_name = _build_mcp_sidecar_container_name(
+        configuration,
+        timestamp,
+    )
+    jina_reader_container_name = _build_jina_reader_container_name(
         configuration,
         timestamp,
     )
@@ -142,6 +160,18 @@ def run_sandbox_container(
         network_name,
         gateway_container_name,
     )
+    jina_reader_commands = _start_jina_reader(
+        configuration,
+        run_directory,
+        network_name,
+        jina_reader_container_name,
+    )
+    _wait_for_jina_reader_ready(
+        configuration,
+        run_directory,
+        network_name,
+        jina_reader_container_name,
+    )
     mcp_sidecar_commands = _start_mcp_sidecar(
         configuration,
         run_directory,
@@ -164,6 +194,7 @@ def run_sandbox_container(
     )
     completed = _run_interactive_command(command)
     _write_mcp_sidecar_logs(configuration, run_directory, mcp_sidecar_container_name)
+    _write_jina_reader_logs(configuration, run_directory, jina_reader_container_name)
     _write_gateway_logs(configuration, run_directory, gateway_container_name)
     _delete_readonly_denied_directory(configuration, run_directory)
     _delete_readonly_persistence_directory(configuration, run_directory)
@@ -177,6 +208,10 @@ def run_sandbox_container(
     mcp_sidecar_cleanup_commands = _build_mcp_sidecar_cleanup_commands(
         configuration,
         mcp_sidecar_container_name,
+    )
+    jina_reader_cleanup_commands = _build_jina_reader_cleanup_commands(
+        configuration,
+        jina_reader_container_name,
     )
 
     return DockerRunResult(
@@ -197,6 +232,9 @@ def run_sandbox_container(
         mcp_sidecar_container_name=mcp_sidecar_container_name,
         mcp_sidecar_commands=mcp_sidecar_commands,
         mcp_sidecar_cleanup_commands=mcp_sidecar_cleanup_commands,
+        jina_reader_container_name=jina_reader_container_name,
+        jina_reader_commands=jina_reader_commands,
+        jina_reader_cleanup_commands=jina_reader_cleanup_commands,
     )
 
 
@@ -264,6 +302,16 @@ def _build_mcp_sidecar_container_name(
         return None
 
     return f"{_MCP_SIDECAR_CONTAINER_NAME_PREFIX}-{timestamp}"
+
+
+def _build_jina_reader_container_name(
+    configuration: DockerConfiguration,
+    timestamp: str,
+) -> str | None:
+    if not _should_start_jina_reader(configuration):
+        return None
+
+    return f"{_JINA_READER_CONTAINER_NAME_PREFIX}-{timestamp}"
 
 
 def _build_network_name(
@@ -822,7 +870,12 @@ def _build_mcp_sidecar_run_command(
         "--env",
         f"HTTPS_PROXY={proxy_url}",
         "--env",
-        f"NO_PROXY=localhost,127.0.0.1,{_MCP_SIDECAR_ALIAS}",
+        f"NO_PROXY=localhost,127.0.0.1,{_MCP_SIDECAR_ALIAS},{_JINA_READER_ALIAS}",
+        "--env",
+        (
+            f"{_JINA_READER_URL_ENVIRONMENT_VARIABLE}="
+            f"http://{_JINA_READER_ALIAS}:{_JINA_READER_PORT}"
+        ),
         "--env",
         f"{_MCP_SIDECAR_AUDIT_LOG_PATH_ENVIRONMENT_VARIABLE}={audit_log_path}",
         "--mount",
@@ -902,6 +955,251 @@ def _write_mcp_sidecar_logs(
     }
     log_text = json.dumps(log_data, indent=2)
     log_path = run_directory / _MCP_SIDECAR_LOG_FILE_NAME
+    log_path.write_text(f"{log_text}\n", encoding="utf-8")
+
+
+def _start_jina_reader(
+    configuration: DockerConfiguration,
+    run_directory: Path,
+    network_name: str | None,
+    jina_reader_container_name: str | None,
+) -> list[list[str]] | None:
+    if not _should_start_jina_reader(configuration):
+        return None
+
+    if network_name is None or jina_reader_container_name is None:
+        raise RuntimeError("Jina Reader requires an internal network.")
+
+    run_command = _build_jina_reader_run_command(
+        network_name,
+        jina_reader_container_name,
+    )
+    result = _run_recorded_docker_command(run_command)
+    _write_jina_reader_start_results(run_directory, [result])
+    return [run_command]
+
+
+def _build_jina_reader_run_command(
+    network_name: str,
+    jina_reader_container_name: str,
+) -> list[str]:
+    proxy_url = "http://egress-gateway:3128"
+    no_proxy = ",".join(
+        (
+            "localhost",
+            "127.0.0.1",
+            _JINA_READER_ALIAS,
+            _MCP_SIDECAR_ALIAS,
+        )
+    )
+    return [
+        _DOCKER_EXECUTABLE,
+        "run",
+        "--detach",
+        "--name",
+        jina_reader_container_name,
+        "--network",
+        network_name,
+        "--network-alias",
+        _JINA_READER_ALIAS,
+        "--env",
+        f"HTTP_PROXY={proxy_url}",
+        "--env",
+        f"HTTPS_PROXY={proxy_url}",
+        "--env",
+        f"NO_PROXY={no_proxy}",
+        _JINA_READER_IMAGE_NAME,
+    ]
+
+
+def _wait_for_jina_reader_ready(
+    configuration: DockerConfiguration,
+    run_directory: Path,
+    network_name: str | None,
+    jina_reader_container_name: str | None,
+    intervals_seconds: tuple[float, ...] = _JINA_READER_READINESS_INTERVALS_SECONDS,
+) -> None:
+    if not _should_start_jina_reader(configuration):
+        return
+
+    if network_name is None or jina_reader_container_name is None:
+        raise RuntimeError("Jina Reader readiness check requires an internal network.")
+
+    phases = [
+        _run_jina_reader_readiness_phase(
+            configuration,
+            network_name,
+            "tcp",
+            _build_jina_reader_tcp_probe_script(),
+            intervals_seconds,
+        ),
+        _run_jina_reader_readiness_phase(
+            configuration,
+            network_name,
+            "fetch",
+            _build_jina_reader_fetch_probe_script(),
+            intervals_seconds,
+        ),
+    ]
+    ready = all(bool(phase["success"]) for phase in phases)
+    result = {
+        "container_name": jina_reader_container_name,
+        "reader_url": f"http://{_JINA_READER_ALIAS}:{_JINA_READER_PORT}",
+        "fetch_url": _JINA_READER_READINESS_URL,
+        "ready": ready,
+        "phases": phases,
+    }
+    _write_jina_reader_readiness_results(run_directory, result)
+    if not ready:
+        raise RuntimeError("Jina Reader did not become ready.")
+
+
+def _run_jina_reader_readiness_phase(
+    configuration: DockerConfiguration,
+    network_name: str,
+    phase_name: str,
+    script: str,
+    intervals_seconds: tuple[float, ...],
+) -> dict[str, object]:
+    attempts = []
+    for attempt_index, interval_seconds in enumerate(intervals_seconds, start=1):
+        if interval_seconds > 0:
+            time.sleep(interval_seconds)
+
+        command = _build_jina_reader_probe_command(
+            configuration,
+            network_name,
+            script,
+        )
+        completed = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        success = completed.returncode == 0
+        attempts.append(
+            {
+                "attempt": attempt_index,
+                "wait_seconds": interval_seconds,
+                "command": command,
+                "returncode": completed.returncode,
+                "stdout": completed.stdout,
+                "stderr": completed.stderr,
+                "success": success,
+            }
+        )
+        if success:
+            break
+
+    return {
+        "name": phase_name,
+        "success": bool(attempts and attempts[-1]["success"]),
+        "attempts": attempts,
+    }
+
+
+def _build_jina_reader_probe_command(
+    configuration: DockerConfiguration,
+    network_name: str,
+    script: str,
+) -> list[str]:
+    return [
+        _DOCKER_EXECUTABLE,
+        "run",
+        "--rm",
+        "--network",
+        network_name,
+        configuration.profile.image_name,
+        "python",
+        "-c",
+        script,
+    ]
+
+
+def _build_jina_reader_tcp_probe_script() -> str:
+    return (
+        "import socket\n"
+        f"with socket.create_connection(('{_JINA_READER_ALIAS}', "
+        f"{_JINA_READER_PORT}), timeout=5):\n"
+        "    print('ready')\n"
+    )
+
+
+def _build_jina_reader_fetch_probe_script() -> str:
+    reader_url = (
+        f"http://{_JINA_READER_ALIAS}:{_JINA_READER_PORT}/{_JINA_READER_READINESS_URL}"
+    )
+    return (
+        "from urllib.request import urlopen\n"
+        f"with urlopen({reader_url!r}, timeout=60) as response:\n"
+        "    status = response.status\n"
+        "    body = response.read(200)\n"
+        "if status < 200 or status >= 300:\n"
+        "    raise SystemExit(status)\n"
+        "print(body.decode('utf-8', errors='replace'))\n"
+    )
+
+
+def _write_jina_reader_readiness_results(
+    run_directory: Path,
+    result: dict[str, object],
+) -> None:
+    results_path = run_directory / _JINA_READER_READINESS_RESULTS_FILE_NAME
+    results_text = json.dumps(result, indent=2)
+    results_path.write_text(f"{results_text}\n", encoding="utf-8")
+
+
+def _write_jina_reader_start_results(
+    run_directory: Path,
+    results: list[dict[str, object]],
+) -> None:
+    results_path = run_directory / _JINA_READER_START_RESULTS_FILE_NAME
+    results_text = json.dumps(results, indent=2)
+    results_path.write_text(f"{results_text}\n", encoding="utf-8")
+
+
+def _write_jina_reader_logs(
+    configuration: DockerConfiguration,
+    run_directory: Path,
+    jina_reader_container_name: str | None,
+) -> None:
+    if not _should_start_jina_reader(configuration):
+        return
+
+    if jina_reader_container_name is None:
+        return
+
+    completed = subprocess.run(
+        [_DOCKER_EXECUTABLE, "logs", jina_reader_container_name],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    (run_directory / _JINA_READER_STDOUT_FILE_NAME).write_text(
+        completed.stdout,
+        encoding="utf-8",
+    )
+    (run_directory / _JINA_READER_STDERR_FILE_NAME).write_text(
+        completed.stderr,
+        encoding="utf-8",
+    )
+    metadata = {
+        "container_name": jina_reader_container_name,
+        "image_name": _JINA_READER_IMAGE_NAME,
+        "log_command": completed.args,
+        "log_returncode": completed.returncode,
+    }
+    metadata_text = json.dumps(metadata, indent=2)
+    metadata_path = run_directory / _JINA_READER_METADATA_FILE_NAME
+    metadata_path.write_text(f"{metadata_text}\n", encoding="utf-8")
+    log_data = {
+        "returncode": completed.returncode,
+        "stdout": completed.stdout,
+        "stderr": completed.stderr,
+    }
+    log_text = json.dumps(log_data, indent=2)
+    log_path = run_directory / _JINA_READER_LOG_FILE_NAME
     log_path.write_text(f"{log_text}\n", encoding="utf-8")
 
 
@@ -991,7 +1289,27 @@ def _build_mcp_sidecar_cleanup_commands(
     return [[_DOCKER_EXECUTABLE, "rm", "--force", mcp_sidecar_container_name]]
 
 
+def _build_jina_reader_cleanup_commands(
+    configuration: DockerConfiguration,
+    jina_reader_container_name: str | None,
+) -> list[list[str]] | None:
+    if not _should_start_jina_reader(configuration):
+        return None
+
+    if jina_reader_container_name is None:
+        return None
+
+    return [[_DOCKER_EXECUTABLE, "rm", "--force", jina_reader_container_name]]
+
+
 def _should_start_mcp_sidecar(configuration: DockerConfiguration) -> bool:
+    return (
+        configuration.run_target == SandboxRunTarget.AGENT
+        and configuration.profile.network_gateway is not None
+    )
+
+
+def _should_start_jina_reader(configuration: DockerConfiguration) -> bool:
     return (
         configuration.run_target == SandboxRunTarget.AGENT
         and configuration.profile.network_gateway is not None
@@ -1755,6 +2073,8 @@ def _run_interactive_command(command: list[str]) -> _InteractiveProcessResult:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
     )
     stdout_chunks: list[str] = []

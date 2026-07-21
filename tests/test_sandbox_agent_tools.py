@@ -7,6 +7,7 @@ import pytest
 from sandbox_agent.tools import (
     get_answer_format,
     get_html_element_name,
+    jina_read_url,
     microsoft_code_sample_search,
     microsoft_docs_fetch,
     microsoft_docs_search,
@@ -123,6 +124,21 @@ def test_microsoft_code_sample_search_calls_mcp_sidecar(monkeypatch) -> None:
             {"query": "agent framework", "language": "python"},
         )
     ]
+
+
+def test_jina_read_url_calls_mcp_sidecar(monkeypatch) -> None:
+    """Verify Jina Reader calls the sidecar wrapper tool."""
+    calls = []
+
+    def fake_call(tool_name: str, arguments: dict[str, str]) -> str:
+        calls.append((tool_name, arguments))
+        return "markdown"
+
+    monkeypatch.setenv("MCP_SIDECAR_URL", "http://mcp-sidecar:8000/mcp")
+    monkeypatch.setattr("sandbox_agent.tools._call_mcp_sidecar_tool", fake_call)
+
+    assert jina_read_url("https://www.nibblon.com/movies/10") == "markdown"
+    assert calls == [("jina_read_url", {"url": "https://www.nibblon.com/movies/10"})]
 
 
 def test_get_answer_format_reads_mcp_sidecar_resource(monkeypatch) -> None:

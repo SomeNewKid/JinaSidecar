@@ -7,6 +7,7 @@ from agents import function_tool
 from .tools import (
     get_answer_format,
     get_html_element_name,
+    jina_read_url,
     microsoft_code_sample_search,
     microsoft_docs_fetch,
     microsoft_docs_search,
@@ -17,6 +18,7 @@ from .tools import (
 
 get_answer_format_tool = function_tool(get_answer_format)
 get_html_element_name_tool = function_tool(get_html_element_name)
+jina_read_url_tool = function_tool(jina_read_url)
 microsoft_code_sample_search_tool = function_tool(microsoft_code_sample_search)
 microsoft_docs_fetch_tool = function_tool(microsoft_docs_fetch)
 microsoft_docs_search_tool = function_tool(microsoft_docs_search)

@@ -14,6 +14,7 @@ from mcp_sidecar.resources import ANSWER_FORMAT_RESOURCE_URI, get_answer_format
 from mcp_sidecar.server import create_mcp_server
 from mcp_sidecar.tools import (
     get_html_element_name,
+    jina_read_url,
     microsoft_code_sample_search,
     microsoft_docs_fetch,
     microsoft_docs_search,
@@ -62,6 +63,167 @@ def test_get_answer_format_writes_audit_record(
 
 
 @pytest.mark.anyio
+async def test_jina_read_url_calls_local_reader_endpoint(monkeypatch) -> None:
+    """Verify Jina Reader receives the fully-qualified URL through its prefix route."""
+    requested_urls = []
+
+    class FakeResponse:
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            _ = args
+
+        def getcode(self) -> int:
+            return 200
+
+        def read(self) -> bytes:
+            return b"# Example\n\nReader output."
+
+    def fake_urlopen(url: str, timeout: float) -> FakeResponse:
+        requested_urls.append((url, timeout))
+        return FakeResponse()
+
+    monkeypatch.setenv("JINA_READER_URL", "http://jina-reader:8081")
+    monkeypatch.setattr("mcp_sidecar.tools.urlopen", fake_urlopen)
+
+    result = await jina_read_url("https://example.com/docs?q=hello world#section")
+
+    assert result == "# Example\n\nReader output."
+    assert requested_urls == [
+        (
+            "http://jina-reader:8081/"
+            "https://example.com/docs?q=hello%20world%23section",
+            60.0,
+        )
+    ]
+
+
+@pytest.mark.anyio
+async def test_jina_read_url_rejects_non_http_urls() -> None:
+    """Verify Jina Reader only accepts fully-qualified HTTP or HTTPS URLs."""
+    with pytest.raises(ValueError, match="fully-qualified HTTP or HTTPS"):
+        await jina_read_url("file:///etc/passwd")
+
+
+@pytest.mark.anyio
+async def test_jina_read_url_rejects_relative_urls() -> None:
+    """Verify Jina Reader rejects URLs without a host."""
+    with pytest.raises(ValueError, match="fully-qualified HTTP or HTTPS"):
+        await jina_read_url("/docs/page")
+
+
+@pytest.mark.anyio
+async def test_jina_read_url_raises_clear_error_for_non_success(monkeypatch) -> None:
+    """Verify non-2xx Reader responses produce clear errors."""
+
+    class FakeResponse:
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            _ = args
+
+        def getcode(self) -> int:
+            return 502
+
+        def read(self) -> bytes:
+            return b"bad gateway"
+
+    def fake_urlopen(url: str, timeout: float) -> FakeResponse:
+        _ = url
+        _ = timeout
+        return FakeResponse()
+
+    monkeypatch.setattr("mcp_sidecar.tools.urlopen", fake_urlopen)
+
+    with pytest.raises(RuntimeError, match="Jina Reader returned HTTP 502"):
+        await jina_read_url("https://example.com")
+
+
+@pytest.mark.anyio
+async def test_jina_read_url_writes_audit_record(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Verify Jina Reader tool calls are written to the audit log."""
+    audit_log_path = tmp_path / "mcp-sidecar-tool-calls.jsonl"
+
+    class FakeResponse:
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            _ = args
+
+        def getcode(self) -> int:
+            return 200
+
+        def read(self) -> bytes:
+            return b"# Example\n\nReader output."
+
+    def fake_urlopen(url: str, timeout: float) -> FakeResponse:
+        _ = url
+        _ = timeout
+        return FakeResponse()
+
+    monkeypatch.setenv("MCP_SIDECAR_AUDIT_LOG_PATH", str(audit_log_path))
+    monkeypatch.setattr("mcp_sidecar.tools.urlopen", fake_urlopen)
+
+    result = await jina_read_url("https://example.com")
+
+    records = _read_jsonl(audit_log_path)
+    assert result == "# Example\n\nReader output."
+    assert records[0]["tool"] == "jina_read_url"
+    assert records[0]["arguments"] == {"url": "https://example.com"}
+    assert records[0]["success"] is True
+    assert records[0]["result_length"] == len(result)
+    assert records[0]["result_preview"] == "# Example\n\nReader output."
+
+
+@pytest.mark.anyio
+async def test_jina_read_url_audits_errors(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Verify failed Jina Reader tool calls are written to the audit log."""
+    audit_log_path = tmp_path / "mcp-sidecar-tool-calls.jsonl"
+
+    class FakeResponse:
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            _ = args
+
+        def getcode(self) -> int:
+            return 502
+
+        def read(self) -> bytes:
+            return b"bad gateway"
+
+    def fake_urlopen(url: str, timeout: float) -> FakeResponse:
+        _ = url
+        _ = timeout
+        return FakeResponse()
+
+    monkeypatch.setenv("MCP_SIDECAR_AUDIT_LOG_PATH", str(audit_log_path))
+    monkeypatch.setattr("mcp_sidecar.tools.urlopen", fake_urlopen)
+
+    with pytest.raises(RuntimeError, match="Jina Reader returned HTTP 502"):
+        await jina_read_url("https://example.com")
+
+    records = _read_jsonl(audit_log_path)
+    assert records[0]["tool"] == "jina_read_url"
+    assert records[0]["arguments"] == {"url": "https://example.com"}
+    assert records[0]["success"] is False
+    assert records[0]["error_type"] == "RuntimeError"
+    assert records[0]["error"] == (
+        "Jina Reader returned HTTP 502 for URL: https://example.com"
+    )
+
+
+@pytest.mark.anyio
 async def test_mcp_server_exposes_html_element_tool() -> None:
     """Verify the MCP server exposes and runs the HTML element tool."""
     server = create_mcp_server()
@@ -103,6 +265,16 @@ def test_mcp_server_exposes_microsoft_learn_wrapper_tools() -> None:
     assert "microsoft_docs_search" in tool_names
     assert "microsoft_docs_fetch" in tool_names
     assert "microsoft_code_sample_search" in tool_names
+
+
+def test_mcp_server_exposes_jina_reader_tool() -> None:
+    """Verify the sidecar exposes the Jina Reader wrapper tool."""
+    server = create_mcp_server()
+
+    tools = anyio.run(server.list_tools)
+    tool_names = {tool.name for tool in tools}
+
+    assert "jina_read_url" in tool_names
 
 
 @pytest.mark.anyio

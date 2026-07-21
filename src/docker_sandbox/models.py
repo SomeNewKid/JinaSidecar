@@ -314,6 +314,9 @@ class DockerRunResult:
     mcp_sidecar_container_name: str | None = None
     mcp_sidecar_commands: list[list[str]] | None = None
     mcp_sidecar_cleanup_commands: list[list[str]] | None = None
+    jina_reader_container_name: str | None = None
+    jina_reader_commands: list[list[str]] | None = None
+    jina_reader_cleanup_commands: list[list[str]] | None = None
 
     def remove_container(self) -> None:
         """Remove disposable Docker resources for this run."""
@@ -331,6 +334,8 @@ class DockerRunResult:
         cleanup_commands = []
         if self.mcp_sidecar_cleanup_commands is not None:
             cleanup_commands.extend(self.mcp_sidecar_cleanup_commands)
+        if self.jina_reader_cleanup_commands is not None:
+            cleanup_commands.extend(self.jina_reader_cleanup_commands)
         cleanup_commands.extend(self.gateway_cleanup_commands)
 
         for command in cleanup_commands:

@@ -12,11 +12,17 @@ from docker_sandbox.profiles import MINIMAL_PROFILE_NAME, get_docker_profile
 from docker_sandbox.sandbox_container import (
     _build_container_environment,
     _build_docker_run_command,
+    _build_jina_reader_cleanup_commands,
+    _build_jina_reader_container_name,
+    _build_jina_reader_run_command,
     _build_mcp_sidecar_cleanup_commands,
     _build_mcp_sidecar_container_name,
     _build_mcp_sidecar_image_build_command,
     _build_mcp_sidecar_image_inspect_command,
     _build_mcp_sidecar_run_command,
+    _start_jina_reader,
+    _wait_for_jina_reader_ready,
+    _write_jina_reader_logs,
     _write_mcp_sidecar_logs,
 )
 
@@ -45,6 +51,30 @@ def test_mcp_sidecar_container_name_is_omitted_without_network() -> None:
     assert container_name is None
 
 
+def test_jina_reader_container_name_is_created_for_agent_network_runs() -> None:
+    """Verify agent runs with a network gateway get a Jina Reader container."""
+    configuration = _create_network_configuration()
+
+    container_name = _build_jina_reader_container_name(
+        configuration,
+        "2026-07-20-16-00-00",
+    )
+
+    assert container_name == "jina-reader-2026-07-20-16-00-00"
+
+
+def test_jina_reader_container_name_is_omitted_without_network() -> None:
+    """Verify no-network runs do not get a Jina Reader container."""
+    configuration = _create_minimal_configuration()
+
+    container_name = _build_jina_reader_container_name(
+        configuration,
+        "2026-07-20-16-00-00",
+    )
+
+    assert container_name is None
+
+
 def test_mcp_sidecar_run_command_uses_internal_network_and_proxy() -> None:
     """Verify the sidecar is started on the internal network with Squid proxy env."""
     command = _build_mcp_sidecar_run_command(
@@ -66,7 +96,11 @@ def test_mcp_sidecar_run_command_uses_internal_network_and_proxy() -> None:
         command,
         "--env",
     )
-    assert "NO_PROXY=localhost,127.0.0.1,mcp-sidecar" in _option_values(
+    assert "NO_PROXY=localhost,127.0.0.1,mcp-sidecar,jina-reader" in _option_values(
+        command,
+        "--env",
+    )
+    assert "JINA_READER_URL=http://jina-reader:8081" in _option_values(
         command,
         "--env",
     )
@@ -87,6 +121,32 @@ def test_mcp_sidecar_run_command_uses_internal_network_and_proxy() -> None:
         "--port",
         "8000",
     ]
+
+
+def test_jina_reader_run_command_uses_internal_network_and_proxy() -> None:
+    """Verify Jina Reader is started on the internal network with Squid proxy env."""
+    command = _build_jina_reader_run_command(
+        "sandbox-agent-net-1",
+        "jina-reader-1",
+    )
+
+    assert command[:4] == ["docker", "run", "--detach", "--name"]
+    assert "jina-reader-1" in command
+    assert _option_value(command, "--network") == "sandbox-agent-net-1"
+    assert _option_value(command, "--network-alias") == "jina-reader"
+    assert "HTTP_PROXY=http://egress-gateway:3128" in _option_values(
+        command,
+        "--env",
+    )
+    assert "HTTPS_PROXY=http://egress-gateway:3128" in _option_values(
+        command,
+        "--env",
+    )
+    assert "NO_PROXY=localhost,127.0.0.1,jina-reader,mcp-sidecar" in _option_values(
+        command,
+        "--env",
+    )
+    assert command[-1] == "ghcr.io/jina-ai/reader:oss"
 
 
 def test_mcp_sidecar_image_commands_use_static_dockerfile() -> None:
@@ -118,6 +178,18 @@ def test_mcp_sidecar_cleanup_removes_sidecar_before_network_cleanup() -> None:
     )
 
     assert cleanup_commands == [["docker", "rm", "--force", "mcp-sidecar-1"]]
+
+
+def test_jina_reader_cleanup_removes_reader_before_network_cleanup() -> None:
+    """Verify Jina Reader cleanup removes the reader container."""
+    configuration = _create_network_configuration()
+
+    cleanup_commands = _build_jina_reader_cleanup_commands(
+        configuration,
+        "jina-reader-1",
+    )
+
+    assert cleanup_commands == [["docker", "rm", "--force", "jina-reader-1"]]
 
 
 def test_agent_environment_includes_mcp_sidecar_url() -> None:
@@ -193,6 +265,170 @@ def test_write_mcp_sidecar_logs_persists_debug_artifacts(
         "log_command": ["docker", "logs", "mcp-sidecar-1"],
         "log_returncode": 0,
     }
+
+
+def test_write_jina_reader_logs_persists_debug_artifacts(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Verify Jina Reader logs are persisted as text and metadata artifacts."""
+    configuration = _create_network_configuration()
+
+    def fake_run(
+        command: list[str],
+        check: bool,
+        capture_output: bool,
+        text: bool,
+    ) -> subprocess.CompletedProcess[str]:
+        assert command == ["docker", "logs", "jina-reader-1"]
+        assert check is False
+        assert capture_output is True
+        assert text is True
+        return subprocess.CompletedProcess(
+            args=command,
+            returncode=0,
+            stdout="reader stdout\n",
+            stderr="reader stderr\n",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    _write_jina_reader_logs(configuration, tmp_path, "jina-reader-1")
+
+    metadata = json.loads((tmp_path / "jina-reader-metadata.json").read_text())
+    assert (tmp_path / "jina-reader-stdout.txt").read_text() == "reader stdout\n"
+    assert (tmp_path / "jina-reader-stderr.txt").read_text() == "reader stderr\n"
+    assert metadata == {
+        "container_name": "jina-reader-1",
+        "image_name": "ghcr.io/jina-ai/reader:oss",
+        "log_command": ["docker", "logs", "jina-reader-1"],
+        "log_returncode": 0,
+    }
+
+
+def test_start_jina_reader_persists_start_results(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Verify Jina Reader startup command results are persisted for debugging."""
+    configuration = _create_network_configuration()
+
+    def fake_run(
+        command: list[str],
+        check: bool,
+        capture_output: bool,
+        text: bool,
+    ) -> subprocess.CompletedProcess[str]:
+        assert command == _build_jina_reader_run_command(
+            "sandbox-agent-net-1",
+            "jina-reader-1",
+        )
+        assert check is False
+        assert capture_output is True
+        assert text is True
+        return subprocess.CompletedProcess(
+            args=command,
+            returncode=0,
+            stdout="reader started\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    commands = _start_jina_reader(
+        configuration,
+        tmp_path,
+        "sandbox-agent-net-1",
+        "jina-reader-1",
+    )
+
+    start_results = json.loads(
+        (tmp_path / "jina-reader-start-results.json").read_text()
+    )
+    assert commands == [
+        _build_jina_reader_run_command("sandbox-agent-net-1", "jina-reader-1")
+    ]
+    assert commands is not None
+    assert start_results == [
+        {
+            "command": commands[0],
+            "returncode": 0,
+            "stdout": "reader started\n",
+            "stderr": "",
+        }
+    ]
+
+
+def test_wait_for_jina_reader_ready_persists_two_phase_results(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Verify Jina Reader readiness writes TCP and fetch probe results."""
+    configuration = _create_network_configuration()
+    calls = []
+    sleeps = []
+
+    def fake_sleep(interval_seconds: float) -> None:
+        sleeps.append(interval_seconds)
+
+    def fake_run(
+        command: list[str],
+        check: bool,
+        capture_output: bool,
+        text: bool,
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append(command)
+        assert check is False
+        assert capture_output is True
+        assert text is True
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(
+                args=command,
+                returncode=1,
+                stdout="",
+                stderr="connection refused",
+            )
+
+        return subprocess.CompletedProcess(
+            args=command,
+            returncode=0,
+            stdout="ready\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr("docker_sandbox.sandbox_container.time.sleep", fake_sleep)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    _wait_for_jina_reader_ready(
+        configuration,
+        tmp_path,
+        "sandbox-agent-net-1",
+        "jina-reader-1",
+        intervals_seconds=(0.0, 1.0),
+    )
+
+    readiness_results = json.loads(
+        (tmp_path / "jina-reader-readiness-results.json").read_text()
+    )
+    assert sleeps == [1.0]
+    assert readiness_results["container_name"] == "jina-reader-1"
+    assert readiness_results["reader_url"] == "http://jina-reader:8081"
+    assert readiness_results["fetch_url"] == "https://example.com"
+    assert readiness_results["ready"] is True
+    assert [phase["name"] for phase in readiness_results["phases"]] == [
+        "tcp",
+        "fetch",
+    ]
+    assert readiness_results["phases"][0]["success"] is True
+    assert readiness_results["phases"][0]["attempts"][0]["success"] is False
+    assert readiness_results["phases"][0]["attempts"][1]["success"] is True
+    assert readiness_results["phases"][1]["success"] is True
+    assert len(calls) == 3
+    assert all(
+        command[:5] == ["docker", "run", "--rm", "--network", "sandbox-agent-net-1"]
+        for command in calls
+    )
+    assert all("sandbox-agent/sandbox-agent:minimal" in command for command in calls)
 
 
 def _create_network_configuration() -> DockerConfiguration:
